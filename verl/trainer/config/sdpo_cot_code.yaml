@@ -1,0 +1,91 @@
+defaults:
+  - ppo_trainer
+  - user
+  - _self_
+
+# MAX_PROMPT_LENGTH=2048, MAX_RESPONSE_LENGTH=8192, MAX_COT_LENGTH=2048, MAX_REPROMPT_LENGTH=12288
+max_model_len: 22528
+
+# ============================================================
+# Student config
+# ============================================================
+actor_rollout_ref:
+  actor:
+    ppo_mini_batch_size: 32
+    policy_loss:
+      loss_mode: sdpo_cot
+    self_distillation:
+      max_reprompt_len: 12288
+      is_clip: 2.0
+      distillation_topk: null
+      full_logit_distillation: false
+    cot_teacher:
+      teacher_rollout_k: 4
+      use_all_k_cot: true
+      outer_loop_interval: 100
+      improvement_metric: delta_reward_vs_prev
+      max_cot_len: 2048
+      max_reprompt_len: 12288
+      include_reward_signal: false
+      # {env_feedback} is filled with test output / error messages from the reward function.
+      # If no feedback is available, it is replaced with "(No test feedback available)".
+      cot_template: "Below is a competitive programming problem, your student's previous\
+        \ attempted solution, and the test execution result. You are a teacher writing\
+        \ guidance for yourself — you will later read this feedback and use it to\
+        \ guide the student to reattempt the problem.{success_example}\n\nProblem:\n\
+        {prompt}\n\nStudent's previous solution (reward={reward:.2f}):\n{response}\n\
+        \nTest execution result:\n{env_feedback}\n\nWrite high-quality, systematic\
+        \ guidance that will enable you (as a teacher reading this later) to lead\
+        \ the student to a correct solution. Be direct and precise: identify the correct\
+        \ algorithm or key insight, pinpoint the exact errors, and provide concrete\
+        \ corrections. You may freely reveal the correct approach, algorithm, formulas,\
+        \ or implementation details — prioritize accuracy and usefulness over brevity.\
+        \ The guidance should be complete enough that anyone reading it can immediately\
+        \ understand what went wrong and exactly how to fix it.\n\nYou MUST end your\
+        \ response with your guidance wrapped in the following tags:\n<feedback>\n\
+        [Your complete, high-quality guidance here]\n</feedback>"
+    optim:
+      lr: 1e-5
+  rollout:
+    n: 8
+    calculate_log_probs: True
+    free_cache_engine: False
+    enable_sleep_mode: False
+
+algorithm:
+  adv_estimator: grpo
+  norm_adv_by_std_in_grpo: False
+  rollout_correction:
+    rollout_is: token
+    rollout_is_threshold: 2.0
+
+data:
+  train_batch_size: 32
+
+trainer:
+  val_before_train: False
+
+# ============================================================
+# Teacher config
+# ============================================================
+teacher:
+  model:
+    path: ???
+
+  actor:
+    optim:
+      lr: 1e-6
+    ppo_mini_batch_size: 32
+    ppo_micro_batch_size_per_gpu: 1
+
+  rollout:
+    temperature: 0.7
+    top_p: 1.0
+    gpu_memory_utilization: 0.6
+    free_cache_engine: False
+    enable_sleep_mode: False
+    tensor_model_parallel_size: 4
+    max_model_len: 22528
+
+  n_gpus_per_node: 4
+  nnodes: 1

@@ -1,0 +1,99 @@
+defaults:
+  - ppo_trainer
+  - user
+  - _self_
+
+# MAX_PROMPT_LENGTH=2048
+# MAX_RESPONSE_LENGTH=8192
+# MAX_COT_LENGTH=2048
+# MAX_REPROMPT_LENGTH=10240
+# MAX_MODEL_LEN=$((TEMPLATE_LENGTH + MAX_PROMPT_LENGTH + MAX_COT_LENGTH + MAX_RESPONSE_LENGTH))
+max_model_len: 22528
+
+# ============================================================
+# Student config (same structure as regular SDPO)
+# ============================================================
+actor_rollout_ref:
+  actor:
+    ppo_mini_batch_size: 32
+    policy_loss:
+      loss_mode: sdpo_cot
+    self_distillation:
+      max_reprompt_len: 10240
+      is_clip: 2.0
+      # For sdpo_cot: teacher_log_probs are pre-computed per-token scalars (log prob of
+      # the actual generated token at each position), NOT full vocabulary distributions.
+      # Both distillation_topk and full_logit_distillation require full vocab distributions,
+      # so both must be disabled. The KL is approximated using sampled-token log probs only.
+      distillation_topk: null
+      full_logit_distillation: false
+    cot_teacher:
+      teacher_rollout_k: 1
+      use_all_k_cot: true
+      outer_loop_interval: 10
+      improvement_metric: delta_reward_vs_prev
+      max_cot_len: 2048
+      max_reprompt_len: 10240
+      include_reward_signal: false
+    optim:
+      lr: 1e-5
+  rollout:
+    n: 8
+    calculate_log_probs: True
+    # Disable sleep mode — vllm's CuMemAllocator uses cuMemCreate which fails
+    # with "invalid/out of memory" on this GPU/driver config, causing SIGSEGV.
+    free_cache_engine: False
+    enable_sleep_mode: False
+
+algorithm:
+  adv_estimator: grpo
+  norm_adv_by_std_in_grpo: False
+  rollout_correction:
+    rollout_is: token
+    rollout_is_threshold: 2.0
+
+data:
+  train_batch_size: 32
+
+trainer:
+  val_before_train: False
+
+# ============================================================
+# Teacher config overrides (merged with actor_rollout_ref in main_ppo.py)
+# Only specify fields that differ from student defaults.
+# ============================================================
+teacher:
+  # Teacher uses REINFORCE++ for outer-loop updates (set automatically in main_ppo.py)
+  # actor:
+  #   policy_loss:
+  #     loss_mode: reinforce_pp  # set by main_ppo.py, no need to repeat here
+
+  # Teacher model (same checkpoint as student by default; overridden via CLI)
+  model:
+    path: ???
+
+  # Teacher optimizer: lower lr than student
+  actor:
+    optim:
+      lr: 1e-6
+    ppo_mini_batch_size: 32
+    ppo_micro_batch_size_per_gpu: 1
+
+  # Teacher vLLM: can use less GPU memory since only generating short CoT
+  rollout:
+    temperature: 0.7
+    # top_p=1.0 bypasses flashinfer top_p path (no_top_p=True → random_sample used instead)
+    # This avoids flashinfer API version mismatch with vllm 0.7.2.
+    top_p: 1.0
+    gpu_memory_utilization: 0.6
+    # Disable sleep mode — vllm's CuMemAllocator uses cuMemCreate which fails
+    # with "invalid/out of memory" on this GPU/driver config, causing SIGSEGV.
+    free_cache_engine: False
+    enable_sleep_mode: False
+    # Use all teacher GPUs as one TP group (single replica, no data parallelism).
+    # Must equal teacher.n_gpus_per_node. Override via CLI if using a different GPU count.
+    tensor_model_parallel_size: 4
+
+  # Teacher resource pool config (used by main_ppo.py)
+  n_gpus_per_node: 4
+  nnodes: 1

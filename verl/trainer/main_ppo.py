@@ -223,6 +223,13 @@ class TaskRunner:
             reward_pool = [config.reward_model.n_gpus_per_node] * config.reward_model.nnodes
             resource_pool_spec["reward_pool"] = reward_pool
 
+        # Add teacher pool for SDPO-CoT
+        loss_mode = config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla")
+        if loss_mode == "sdpo_cot":
+            teacher_n_gpus = OmegaConf.select(config, "teacher.n_gpus_per_node", default=4)
+            teacher_nnodes = OmegaConf.select(config, "teacher.nnodes", default=1)
+            resource_pool_spec["teacher_pool"] = [teacher_n_gpus] * teacher_nnodes
+
         from verl.trainer.ppo.ray_trainer import ResourcePoolManager
 
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
@@ -268,6 +275,20 @@ class TaskRunner:
             self.role_worker_mapping[Role.RefPolicy] = ray.remote(ref_policy_cls)
             self.mapping[Role.RefPolicy] = "global_pool"
 
+    def add_teacher_worker(self, config, actor_rollout_cls):
+        """Add independent teacher worker for SDPO-CoT (loss_mode == 'sdpo_cot')."""
+        from verl.trainer.ppo.ray_trainer import Role
+
+        loss_mode = config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla")
+        if loss_mode != "sdpo_cot":
+            return
+
+        # Teacher uses the same AsyncActorRolloutRefWorker class as the student.
+        # Generation must go through a dedicated teacher AgentLoopManager (created in ray_trainer.py),
+        # not via direct worker_group.generate_sequences() calls.
+        self.role_worker_mapping[Role.Teacher] = ray.remote(actor_rollout_cls)
+        self.mapping[Role.Teacher] = "teacher_pool"
+
     def run(self, config):
         """Execute the main PPO training workflow.
 
@@ -289,6 +310,26 @@ class TaskRunner:
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
 
+        # SDPO-CoT: build the full teacher config by merging actor_rollout_ref defaults
+        # with teacher-specific overrides. This allows sdpo_cot.yaml to only specify
+        # the fields that differ from the student config.
+        loss_mode = config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla")
+        if loss_mode == "sdpo_cot":
+            from omegaconf import open_dict
+
+            teacher_overrides = OmegaConf.select(config, "teacher", default=OmegaConf.create({}))
+            # Start from a deep copy of actor_rollout_ref to inherit all defaults
+            merged_teacher = OmegaConf.merge(
+                OmegaConf.to_container(config.actor_rollout_ref, resolve=True),
+                OmegaConf.to_container(teacher_overrides, resolve=True),
+            )
+            # Ensure teacher uses reinforce_pp loss for outer loop
+            merged_teacher.setdefault("actor", {})
+            merged_teacher["actor"].setdefault("policy_loss", {})
+            merged_teacher["actor"]["policy_loss"]["loss_mode"] = "reinforce_pp"
+            with open_dict(config):
+                config.teacher = OmegaConf.create(merged_teacher)
+
         actor_rollout_cls, ray_worker_group_cls = self.add_actor_rollout_worker(config)
         self.add_critic_worker(config)
 
@@ -302,6 +343,9 @@ class TaskRunner:
 
         # Add a reference policy worker if KL loss or KL reward is used.
         self.add_ref_policy_worker(config, actor_rollout_cls)
+
+        # Add teacher worker for SDPO-CoT (independent worker on separate GPUs)
+        self.add_teacher_worker(config, actor_rollout_cls)
 
         # validate config
         validate_config(

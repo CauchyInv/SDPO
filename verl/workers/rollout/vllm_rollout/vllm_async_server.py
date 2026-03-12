@@ -25,7 +25,7 @@ from uuid import uuid4
 import cloudpickle as pickle
 import numpy as np
 import ray
-import vllm.entrypoints.cli.serve
+import vllm
 import zmq
 from packaging import version
 from ray.actor import ActorHandle
@@ -41,8 +41,12 @@ from vllm.outputs import RequestOutput
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import EngineCoreProc
-from vllm.v1.engine.utils import CoreEngineProcManager
 from vllm.v1.executor.abstract import Executor
+
+try:
+    from vllm.v1.engine.utils import CoreEngineProcManager
+except ImportError:
+    CoreEngineProcManager = None
 
 from verl.single_controller.ray import RayClassWithInitArgs
 from verl.utils.config import omega_conf_to_dataclass
@@ -75,7 +79,12 @@ if _VLLM_VERSION > version.parse("0.11.0"):
 
         get_encoding()
 else:
-    from vllm.utils import FlexibleArgumentParser, get_tcp_uri
+    from vllm.utils import FlexibleArgumentParser
+    try:
+        from vllm.utils import get_tcp_uri
+    except ImportError:
+        def get_tcp_uri(host: str, port: int) -> str:
+            return f"tcp://{host}:{port}"
 if _VLLM_VERSION >= version.parse("0.12.0"):
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.outputs import ModelRunnerOutput
@@ -90,7 +99,8 @@ class ExternalZeroMQDistributedExecutor(Executor):
     uses_ray: bool = False
 
     def _init_executor(self) -> None:
-        dp_rank_local = self.vllm_config.parallel_config.data_parallel_rank_local
+        # data_parallel_rank_local was added in vllm >= 0.12.0; default to 0 (no DP).
+        dp_rank_local = getattr(self.vllm_config.parallel_config, "data_parallel_rank_local", 0)
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
 
         addresses = os.environ["VERL_VLLM_ZMQ_ADDRESSES"].split(",")
@@ -371,19 +381,42 @@ class vLLMHttpServer:
         if self.replica_rank == 0:
             pprint(server_args)
 
-        CMD_MODULES = [vllm.entrypoints.cli.serve]
-        parser = FlexibleArgumentParser(description="vLLM CLI")
-        subparsers = parser.add_subparsers(required=False, dest="subparser")
-        cmds = {}
-        for cmd_module in CMD_MODULES:
-            new_cmds = cmd_module.cmd_init()
-            for cmd in new_cmds:
-                cmd.subparser_init(subparsers).set_defaults(dispatch_function=cmd.cmd)
-                cmds[cmd.name] = cmd
-        server_args = parser.parse_args(args=server_args)
-        server_args.model = server_args.model_tag
-        if server_args.subparser in cmds:
-            cmds[server_args.subparser].validate(server_args)
+        if _VLLM_VERSION > version.parse("0.11.0"):
+            import vllm.entrypoints.cli.serve
+            CMD_MODULES = [vllm.entrypoints.cli.serve]
+            parser = FlexibleArgumentParser(description="vLLM CLI")
+            subparsers = parser.add_subparsers(required=False, dest="subparser")
+            cmds = {}
+            for cmd_module in CMD_MODULES:
+                new_cmds = cmd_module.cmd_init()
+                for cmd in new_cmds:
+                    cmd.subparser_init(subparsers).set_defaults(dispatch_function=cmd.cmd)
+                    cmds[cmd.name] = cmd
+            server_args = parser.parse_args(args=server_args)
+            server_args.model = server_args.model_tag
+            if server_args.subparser in cmds:
+                cmds[server_args.subparser].validate(server_args)
+        else:
+            # vllm <= 0.11.0: CLI serve module absent. Build Namespace directly from
+            # args dict so that AsyncEngineArgs.from_cli_args() can read attributes
+            # by name without going through the CLI parser.
+            import dataclasses as _dc
+            # Start from AsyncEngineArgs defaults, then overlay our config.
+            _default_ea = AsyncEngineArgs(model=self.model_config.local_path)
+            _ns_dict = {f.name: getattr(_default_ea, f.name) for f in _dc.fields(_default_ea)}
+            # Overlay with our config dict (underscore keys match AsyncEngineArgs field names).
+            for _k, _v in args.items():
+                if _v is not None and _k in _ns_dict:
+                    # override_generation_config was json.dumps()'d for CLI parsing, but
+                    # vllm 0.7.x AsyncEngineArgs stores it as a dict; decode it back.
+                    if _k == "override_generation_config" and isinstance(_v, str):
+                        try:
+                            _v = json.loads(_v)
+                        except Exception:
+                            pass
+                    _ns_dict[_k] = _v
+            _ns_dict["model"] = self.model_config.local_path
+            server_args = argparse.Namespace(**_ns_dict)
 
         # 2. setup distributed executor backend
         distributed_executor_backend = ExternalZeroMQDistributedExecutor if len(self.workers) > 0 else None
@@ -405,26 +438,106 @@ class vLLMHttpServer:
     async def run_server(self, args: argparse.Namespace):
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
-        vllm_config = engine_args.create_engine_config(usage_context=usage_context)
-        vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
+        # vllm <= 0.11.0: create_engine_config() queries CUDA device even in the HTTP
+        # server process (which has no GPU resources). Temporarily unset CUDA_VISIBLE_DEVICES
+        # so vllm falls back to returning the logical device id instead of failing.
+        # Also, ensure VLLM_USE_V1=1 so create_engine_config sets worker_cls to the
+        # V1 worker (vllm.v1.worker.gpu_worker.Worker) which supports get_kv_cache_spec etc.
+        _cvd_backup = os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        _v1_backup = os.environ.get("VLLM_USE_V1", None)
+        os.environ["VLLM_USE_V1"] = "1"
+        try:
+            # Reload envs singleton so the new VLLM_USE_V1 value is picked up.
+            import vllm.envs as _vllm_envs
+            _vllm_envs.VLLM_USE_V1 = True
+            vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        finally:
+            if _cvd_backup is not None:
+                os.environ["CUDA_VISIBLE_DEVICES"] = _cvd_backup
+            if _v1_backup is None:
+                os.environ.pop("VLLM_USE_V1", None)
+            else:
+                os.environ["VLLM_USE_V1"] = _v1_backup
+            _vllm_envs.VLLM_USE_V1 = (_v1_backup == "1") if _v1_backup is not None else False
+        # vllm >= 0.12.0 added data_parallel_master_port to ParallelConfig;
+        # skip the assignment for older versions.
+        if hasattr(vllm_config.parallel_config, "data_parallel_master_port"):
+            vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
 
-        fn_args = set(dict(inspect.signature(AsyncLLM.from_vllm_config).parameters).keys())
-        kwargs = {}
-        if "enable_log_requests" in fn_args:
-            kwargs["enable_log_requests"] = engine_args.enable_log_requests
-        if "disable_log_stats" in fn_args:
-            kwargs["disable_log_stats"] = engine_args.disable_log_stats
+        if _VLLM_VERSION > version.parse("0.11.0"):
+            fn_args = set(dict(inspect.signature(AsyncLLM.from_vllm_config).parameters).keys())
+            kwargs = {}
+            if "enable_log_requests" in fn_args:
+                kwargs["enable_log_requests"] = engine_args.enable_log_requests
+            if "disable_log_stats" in fn_args:
+                kwargs["disable_log_stats"] = engine_args.disable_log_stats
+            engine_client = AsyncLLM.from_vllm_config(vllm_config=vllm_config, usage_context=usage_context, **kwargs)
+        else:
+            # vllm <= 0.11.0: AsyncLLM only has from_engine_args, not from_vllm_config.
+            # from_engine_args calls Executor.get_class() which doesn't know about our
+            # custom ExternalZeroMQDistributedExecutor. Call AsyncLLM() directly instead.
+            #
+            # vllm 0.7.x MPClient.__init__ calls signal.signal(SIGUSR1, ...) which
+            # requires the main thread. Since vLLMHttpServer runs inside a Ray actor
+            # (non-main thread), we temporarily make signal registration a no-op.
+            import threading as _threading
+            import signal as _signal
+            _executor_cls = args.distributed_executor_backend or ExternalZeroMQDistributedExecutor
+            _in_non_main_thread = _threading.current_thread() is not _threading.main_thread()
+            if _in_non_main_thread:
+                _orig_signal_fn = _signal.signal
+                _signal.signal = lambda signum, handler: None
+            try:
+                engine_client = AsyncLLM(
+                    vllm_config=vllm_config,
+                    executor_class=_executor_cls,
+                    log_stats=not engine_args.disable_log_stats,
+                    usage_context=usage_context,
+                )
+            finally:
+                if _in_non_main_thread:
+                    _signal.signal = _orig_signal_fn
 
-        engine_client = AsyncLLM.from_vllm_config(vllm_config=vllm_config, usage_context=usage_context, **kwargs)
+        # Don't keep the dummy data in memory.
+        # reset_mm_cache was renamed / removed in vllm <= 0.11.0; fall back gracefully.
+        if hasattr(engine_client, "reset_mm_cache"):
+            await engine_client.reset_mm_cache()
+        elif hasattr(engine_client, "reset_prefix_cache"):
+            await engine_client.reset_prefix_cache()
 
-        # Don't keep the dummy data in memory
-        await engine_client.reset_mm_cache()
+        if _VLLM_VERSION <= version.parse("0.11.0"):
+            # vllm 0.7.x build_app() accesses OpenAI server args (e.g. disable_fastapi_docs)
+            # that are not part of AsyncEngineArgs. Fill them in from make_arg_parser defaults.
+            try:
+                from vllm.entrypoints.openai.api_server import make_arg_parser as _make_arg_parser
+                _full_parser = _make_arg_parser(FlexibleArgumentParser())
+                _full_ns = _full_parser.parse_args(args=["--model", engine_args.model])
+                # Overlay with our already-set engine args.
+                for _k, _v in vars(args).items():
+                    setattr(_full_ns, _k, _v)
+                args = _full_ns
+            except Exception:
+                # Fallback: set missing server attrs to safe defaults.
+                for _k, _v in {
+                    "disable_fastapi_docs": False,
+                    "api_key": None,
+                    "lora_modules": None,
+                    "prompt_adapters": None,
+                    "root_path": None,
+                    "middleware": [],
+                    "return_tokens_as_token_ids": False,
+                    "chat_template": None,
+                    "response_role": "assistant",
+                }.items():
+                    if not hasattr(args, _k):
+                        setattr(args, _k, _v)
 
         app = build_app(args)
         if _VLLM_VERSION > version.parse("0.11.0"):
             await init_app_state(engine_client, app.state, args)
         else:
-            await init_app_state(engine_client, vllm_config, app.state, args)
+            # vllm 0.7.x: init_app_state(engine_client, model_config, state, args)
+            await init_app_state(engine_client, vllm_config.model_config, app.state, args)
         if self.replica_rank == 0 and self.node_rank == 0:
             logger.info(f"Initializing a V1 LLM engine with config: {vllm_config}")
 
@@ -502,7 +615,12 @@ class vLLMHttpServer:
         if video_data is not None:
             multi_modal_data["video"] = video_data
 
-        prompt = TokensPrompt(prompt_token_ids=prompt_ids, multi_modal_data=multi_modal_data)
+        # vllm 0.7.x raises ValueError if multi_modal_data is not None (even empty dict)
+        # for text-only models. Only pass it when there is actual multimodal content.
+        prompt = TokensPrompt(
+            prompt_token_ids=prompt_ids,
+            multi_modal_data=multi_modal_data if multi_modal_data else None,
+        )
 
         # Add lora request
         lora_request = None
@@ -530,7 +648,7 @@ class vLLMHttpServer:
 
         token_ids = final_res.outputs[0].token_ids
         log_probs = None
-        if sampling_params.logprobs is not None:
+        if sampling_params.logprobs is not None and final_res.outputs[0].logprobs is not None:
             log_probs = [logprobs[token_ids[i]].logprob for i, logprobs in enumerate(final_res.outputs[0].logprobs)]
 
         routed_experts = None
@@ -578,7 +696,9 @@ class vLLMHttpServer:
             await self.engine.reset_prefix_cache()
 
     async def wait_for_requests_to_drain(self):
-        await self.engine.wait_for_requests_to_drain()
+        # wait_for_requests_to_drain was added in vllm >= 0.12.0; skip for older versions.
+        if hasattr(self.engine, "wait_for_requests_to_drain"):
+            await self.engine.wait_for_requests_to_drain()
 
     async def abort_all_requests(self, reset_prefix_cache: bool = True) -> dict[str, Any]:
         """Abort all ongoing generation requests.

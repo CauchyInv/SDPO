@@ -1,0 +1,87 @@
+defaults:
+  - ppo_trainer
+  - user
+  - _self_
+
+# MAX_PROMPT_LENGTH=512 (AIME problems are short)
+# MAX_RESPONSE_LENGTH=8192
+# MAX_COT_LENGTH=2048
+# MAX_REPROMPT_LENGTH=10752
+max_model_len: 16384
+
+# ============================================================
+# Student config
+# ============================================================
+actor_rollout_ref:
+  actor:
+    ppo_mini_batch_size: 32
+    policy_loss:
+      loss_mode: sdpo_cot
+    self_distillation:
+      max_reprompt_len: 10240
+      is_clip: 2.0
+      distillation_topk: null
+      full_logit_distillation: false
+    cot_teacher:
+      teacher_rollout_k: 4
+      use_all_k_cot: true
+      outer_loop_interval: 1
+      improvement_metric: delta_reward_vs_prev
+      max_cot_len: 2048
+      max_reprompt_len: 10240
+      include_reward_signal: false
+      cot_template: "Below is a competition math problem, a student's attempted solution,\
+        \ and the correct answer.\n\nProblem: {prompt}\n\nCorrect answer: {ground_truth}\n\
+        \nStudent's solution (reward={reward:.2f}): {response}\n\nPlease review the\
+        \ student's solution and provide constructive guidance and feedback that will\
+        \ help the student solve this problem more effectively. Your review should: (1)\
+        \ summarize the key insight or correct approach needed; (2) point out any errors\
+        \ or missing steps if present, or affirm what the student did well if correct;\
+        \ (3) give a direct, actionable hint. Do NOT state the final answer.\n\nYou\
+        \ MUST end your response by wrapping your final concise guidance in the following\
+        \ tags (required):\n<feedback>\nYour concise review and guidance here.\n</feedback>\n\
+        \nReview and Guidance:"
+    optim:
+      lr: 1e-5
+  rollout:
+    n: 8
+    calculate_log_probs: True
+    free_cache_engine: False
+    enable_sleep_mode: False
+
+algorithm:
+  adv_estimator: grpo
+  norm_adv_by_std_in_grpo: False
+  rollout_correction:
+    rollout_is: token
+    rollout_is_threshold: 2.0
+
+data:
+  train_batch_size: 32
+
+trainer:
+  val_before_train: False
+
+# ============================================================
+# Teacher config
+# ============================================================
+teacher:
+  model:
+    path: ???
+
+  actor:
+    optim:
+      lr: 1e-6
+    ppo_mini_batch_size: 32
+    ppo_micro_batch_size_per_gpu: 1
+
+  rollout:
+    temperature: 0.7
+    top_p: 1.0
+    gpu_memory_utilization: 0.6
+    free_cache_engine: False
+    enable_sleep_mode: False
+    tensor_model_parallel_size: 4
+
+  n_gpus_per_node: 4
+  nnodes: 1

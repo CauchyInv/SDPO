@@ -27,6 +27,7 @@ from .optimizer import OptimizerConfig
 
 __all__ = [
     "SelfDistillationConfig",
+    "CoTTeacherConfig",
     "PolicyLossConfig",
     "RouterReplayConfig",
     "ActorConfig",
@@ -113,6 +114,81 @@ class SelfDistillationConfig(BaseConfig):
 
 
 @dataclass
+class CoTTeacherConfig(BaseConfig):
+    """Configuration for CoT-based teacher in SDPO-CoT.
+
+    Used on the student side when policy_loss.loss_mode == "sdpo_cot".
+    The teacher worker itself uses policy_loss.loss_mode == "reinforce_pp".
+
+    Args:
+        teacher_rollout_k (int): Number of CoT samples generated per student response (k >= 1).
+        use_all_k_cot (bool): If True, expand student batch by k and distill from each of the k
+            CoTs independently (k distill updates per step). If False (default), average the k
+            teacher log probs and do one distill update per student response.
+        cot_template (str): Template for teacher input prompt. Uses {prompt} and {response}.
+        include_reward_signal (bool): Whether to append student reward to teacher input.
+        reward_signal_template (str): Template appended to cot_template when include_reward_signal=True.
+            Uses {reward}.
+        max_cot_len (int): Maximum number of tokens for generated CoT.
+        max_reprompt_len (int): Maximum tokens for [prompt + CoT] context when building
+            the teacher distillation input [prompt + CoT + student_response].
+        outer_loop_interval (int): Number of inner loop steps between teacher RL updates.
+        improvement_metric (str): Metric used as teacher reward in outer loop.
+            Options: "delta_reward_vs_prev", "absolute_reward", "distillation_loss_drop".
+        cot_reward_mode (str): How to compute per-CoT reward for the outer-loop REINFORCE signal.
+            Options:
+            - "log_prob": (default) Use teacher seq log-prob on student response, sign-flipped by
+              student reward, then min-max normalized within each sample's k CoTs.
+            - "prob_ratio": Use exp(log P_teacher(resp|prompt+CoT) - log P_student(resp|prompt))
+              as a probability ratio. When student reward >= threshold, normalize to [0,1].
+              When student reward < threshold, normalize and apply (1-x) so that CoTs making
+              wrong responses less likely get higher reward.
+            - "reverse_kl": Use KL(student||teacher_conditioned_on_CoT) ≈
+              mean_t[log P_student(t) - log P_teacher(t|CoT)] as per-token scalar.
+              When student reward >= threshold, normalize to [0,1] then apply (1-x) so that
+              CoTs with lower KL (closer to student) get higher reward.
+              When student reward < threshold, normalize to [0,1] directly so that CoTs with
+              higher KL (pushing student to change) get higher reward.
+    """
+
+    teacher_rollout_k: int = 1
+    use_all_k_cot: bool = False
+    cot_template: str = (
+        "Below is a problem and a student's attempt. "
+        "Please provide detailed revision suggestions:\n\n"
+        "Problem: {prompt}\n\n"
+        "Student response: {response}\n\n"
+        "Revision suggestions:"
+    )
+    include_reward_signal: bool = False
+    reward_signal_template: str = (
+        "(The student's score for this response is: {reward:.2f})\n\n"
+        "Revision suggestions:"
+    )
+    max_cot_len: int = 2048
+    max_reprompt_len: int = 10240
+    outer_loop_interval: int = 10
+    improvement_metric: str = "delta_reward_vs_prev"
+    cot_reward_mode: str = "log_prob"
+
+    def __post_init__(self):
+        if self.teacher_rollout_k < 1:
+            raise ValueError(f"cot_teacher.teacher_rollout_k must be >= 1, got {self.teacher_rollout_k}")
+        valid_metrics = ["delta_reward_vs_prev", "absolute_reward", "distillation_loss_drop"]
+        if self.improvement_metric not in valid_metrics:
+            raise ValueError(
+                f"cot_teacher.improvement_metric must be one of {valid_metrics}, "
+                f"got {self.improvement_metric}"
+            )
+        valid_reward_modes = ["log_prob", "prob_ratio", "reverse_kl"]
+        if self.cot_reward_mode not in valid_reward_modes:
+            raise ValueError(
+                f"cot_teacher.cot_reward_mode must be one of {valid_reward_modes}, "
+                f"got {self.cot_reward_mode}"
+            )
+
+
+@dataclass
 class RouterReplayConfig(BaseConfig):
     """Configuration for router replay in MoE models.
 
@@ -148,7 +224,8 @@ class PolicyLossConfig(BaseConfig):
     The inheritance from BaseConfig provides omegaconf.DictConfig-like interface for a dataclass config.
 
     Args:
-        loss_mode (str): Loss function mode. Options: 'vanilla', 'clip-cov', 'kl-cov', 'gpg', 'sdpo'.
+        loss_mode (str): Loss function mode. Options: 'vanilla', 'clip-cov', 'kl-cov', 'gpg', 'sdpo',
+            'sdpo_cot' (student in CoT-teacher setting), 'reinforce_pp' (teacher outer loop).
         clip_cov_ratio (float): Ratio of tokens to be clipped for clip-cov loss.
         clip_cov_lb (float): Lower bound for clip-cov loss.
         clip_cov_ub (float): Upper bound for clip-cov loss.
@@ -249,6 +326,7 @@ class ActorConfig(BaseConfig):
     model_config: HFModelConfig = field(default_factory=BaseConfig)
     router_replay: RouterReplayConfig = field(default_factory=RouterReplayConfig)
     self_distillation: SelfDistillationConfig = field(default_factory=SelfDistillationConfig)
+    cot_teacher: CoTTeacherConfig = field(default_factory=CoTTeacherConfig)
 
     # Store global batch info for loss aggregation:
     # dp_size: data parallel size

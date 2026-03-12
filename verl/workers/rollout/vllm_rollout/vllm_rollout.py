@@ -105,6 +105,15 @@ def _monkey_patch_compute_logits(model, vocab_size: int):
         **kwargs,
     ) -> torch.Tensor:
         logits = original_compute_logits(*args, **kwargs)
+        if logits is None:
+            # vllm V1 profile_run calls compute_logits(hidden_states, None);
+            # the model returns None for sampling_metadata=None.
+            # Return a dummy tensor so profile_run can proceed.
+            hidden_states = args[0] if args else None
+            if hidden_states is not None and hasattr(hidden_states, "shape"):
+                logits = hidden_states.new_zeros(hidden_states.shape[0], vocab_size)
+            else:
+                logits = torch.zeros(1, vocab_size)
         logits[..., vocab_size:] = float("-inf")
         return logits
 
@@ -225,6 +234,64 @@ class vLLMAsyncRollout(BaseRollout):
                 # Will remove the patch after vllm support on-the-fly quant for rollout natively.
                 apply_vllm_fp8_patches()
 
+        # vllm 0.7.x V1 engine: the V1 model runner uses vllm.v1.attention.backends
+        # (FlashAttentionMetadata with num_actual_tokens), but legacy attention backends
+        # (flashinfer, flash_attn V0) expect V0-style metadata fields.
+        # Instead of patching the many missing fields, redirect get_attn_backend to
+        # return the V1 FlashAttentionBackend which is designed for V1 metadata.
+        import vllm as _vllm
+        if vs.parse(_vllm.__version__) < vs.parse("0.8.0"):
+            import torch as _torch
+
+            try:
+                from vllm.v1.attention.backends.flash_attn import (
+                    FlashAttentionBackend as _V1FlashBackend,
+                )
+                import vllm.attention.selector as _attn_selector
+
+                def _v1_get_attn_backend(*args, **kwargs):
+                    return _V1FlashBackend
+
+                _attn_selector.get_attn_backend = _v1_get_attn_backend
+                # Patch in attention.layer in case it was already imported.
+                try:
+                    import vllm.attention.layer as _attn_layer
+                    if hasattr(_attn_layer, "get_attn_backend"):
+                        _attn_layer.get_attn_backend = _v1_get_attn_backend
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+            # Also patch V1 FlashAttentionImpl.forward to handle attn_metadata=None
+            # during profile_run (memory profiling dummy run).
+            try:
+                from vllm.v1.attention.backends.flash_attn import (
+                    FlashAttentionImpl as _V1FlashImpl,
+                )
+                _orig_v1_forward = _V1FlashImpl.forward
+
+                def _safe_v1_forward(self, layer, query, key, value, kv_cache, attn_metadata, output=None):
+                    if attn_metadata is None:
+                        if output is not None:
+                            return output.zero_()
+                        return _torch.zeros_like(query)
+                    return _orig_v1_forward(self, layer, query, key, value, kv_cache, attn_metadata, output)
+
+                _V1FlashImpl.forward = _safe_v1_forward
+            except Exception:
+                pass
+
+            # vllm 0.7.x V1 sampler uses flashinfer for top-p/top-k sampling.
+            # The installed flashinfer version has an incompatible API (returns 1 value
+            # instead of 2-tuple). Force the PyTorch native path by setting the
+            # module-level bool to False (NOT a lambda — lambda is truthy!).
+            try:
+                import vllm.v1.sample.ops.topk_topp_sampler as _topp_mod
+                _topp_mod.is_flashinfer_available = False
+            except Exception:
+                pass
+
         self.inference_engine = self._build_inference_engine()
         self.inference_engine.init_worker(all_kwargs)
 
@@ -247,7 +314,13 @@ class vLLMAsyncRollout(BaseRollout):
             tags: weights or kv_cache.
         """
         if self.config.free_cache_engine:
-            self.inference_engine.wake_up(tags=tags)
+            import inspect as _inspect
+            _wake_up_sig = _inspect.signature(self.inference_engine.wake_up)
+            if "tags" in _wake_up_sig.parameters:
+                self.inference_engine.wake_up(tags=tags)
+            else:
+                # vllm 0.7.x wake_up() takes no keyword args
+                self.inference_engine.wake_up()
 
     async def release(self):
         """Release weights and kv cache in GPU memory."""

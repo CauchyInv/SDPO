@@ -373,6 +373,13 @@ class RayPPOTrainer:
         self.use_prefix_grouper = self.config.actor_rollout_ref.actor.get("use_prefix_grouper", False)
         self.use_legacy_worker_impl = config.trainer.get("use_legacy_worker_impl", "auto")
 
+        # SDPO-CoT teacher state
+        self.teacher_wg = None
+        self.teacher_async_rollout_manager = None  # AgentLoopManager for teacher generation
+        self.inner_loop_step_counter: int = 0
+        self.prev_batch_avg_reward: Optional[float] = None
+        self._outer_loop_count: int = 0
+
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
 
     def _create_dataloader(self, train_dataset, val_dataset, collate_fn, train_sampler: Optional[Sampler]):
@@ -795,6 +802,604 @@ class RayPPOTrainer:
             "self_distillation_mask": self_distillation_mask,
         }), metrics
 
+    def _generate_teacher_cot(
+        self,
+        batch: DataProto,
+        reward_tensor: torch.Tensor,
+        reward_extra_infos_dict: Optional[dict] = None,
+    ) -> tuple[DataProto, dict]:
+        """Generate k CoT revision suggestions per student response from the teacher model.
+
+        Steps:
+        1. Build teacher generation prompts (bs prompts total).
+        2. Generate k CoTs per prompt via teacher vLLM → bs*k CoT responses.
+        3. Build bs*k reprompt messages: [prompt + CoT_j + student_response].
+        4. Compute bs*k teacher log probs on student response tokens via teacher_wg.compute_log_prob().
+        5. Average over k → (bs, resp_len) for inner loop distillation.
+
+        Returns:
+            cot_data: DataProto with batch tensors of shape (bs*k, ...):
+                - cot_responses: CoT token IDs (bs*k, cot_len)
+                - cot_response_mask: CoT token mask (bs*k, cot_len)
+                - cot_input_ids: [cot_prompt + CoT] token IDs (bs*k, full_len) [for outer loop]
+                - cot_attention_mask: full attention mask (bs*k, full_len) [for outer loop]
+              meta_info entries (not in batch to avoid size mismatch):
+                - teacher_log_probs_avg: (bs, resp_len) — avg over k, for inner loop
+                - teacher_log_probs_per_cot: (bs*k, resp_len) — per-CoT, for outer loop
+                - student_resp_mask: (bs, resp_len)
+                - teacher_rollout_k: int k
+                - original_batch_size: int bs
+            metrics: dict of CoT-related metrics
+        """
+        from verl.utils.config import omega_conf_to_dataclass
+        from verl.workers.config.actor import CoTTeacherConfig
+        _cot_raw = OmegaConf.to_container(self.config.actor_rollout_ref.actor, resolve=True, throw_on_missing=False)
+        cfg = omega_conf_to_dataclass(_cot_raw.get("cot_teacher", {}), CoTTeacherConfig)
+        bs = batch.batch.batch_size[0]
+        k = cfg.teacher_rollout_k
+
+        # Decode student responses and extract prompts
+        responses = batch.batch["responses"]
+        response_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in responses]
+        prompt_texts = [msgs[-1]["content"] for msgs in batch.non_tensor_batch["raw_prompt"]]
+        rewards_list = reward_tensor.sum(-1).tolist()
+        ground_truths = [batch.non_tensor_batch["reward_model"][i]["ground_truth"] for i in range(bs)]
+
+        # Collect environment feedback (test output / error messages) if available.
+        # The template can use {env_feedback}; if not available, a fallback string is used.
+        raw_env_feedback = []
+        if reward_extra_infos_dict is not None:
+            raw_env_feedback = reward_extra_infos_dict.get("feedback", []) or []
+        env_feedbacks = []
+        for i in range(bs):
+            fb = raw_env_feedback[i] if i < len(raw_env_feedback) else None
+            if fb and isinstance(fb, str) and fb.strip():
+                env_feedbacks.append(fb.strip())
+            else:
+                env_feedbacks.append("(No test feedback available)")
+
+        # Collect one successful sample per uid for injection into teacher prompt.
+        # Mimics original SDPO: if the group has a correct rollout, show it to the teacher.
+        success_threshold_for_cot = 0.5
+        success_by_uid_cot = self._collect_solutions_by_uid(batch, reward_tensor, success_threshold_for_cot)
+        success_example_texts = [
+            self._get_solution(
+                i,
+                success_by_uid_cot,
+                batch.non_tensor_batch["uid"],
+                response_texts,
+                dont_reprompt_on_self_success=True,   # don't show the student its own correct answer
+                remove_thinking_from_demonstration=True,
+            )
+            for i in range(bs)
+        ]
+
+        # Build teacher generation prompts via cot_template (one per student response).
+        # All format variables are passed; unused ones are silently ignored by Python .format().
+        messages = []
+        for i in range(bs):
+            template = cfg.reward_signal_template if cfg.include_reward_signal else cfg.cot_template
+            success_ex = success_example_texts[i]
+            success_example_section = (
+                f"\n\nA correct solution for reference:\n{success_ex}" if success_ex else ""
+            )
+            cot_text = template.format(
+                prompt=prompt_texts[i],
+                response=response_texts[i],
+                reward=rewards_list[i],
+                ground_truth=ground_truths[i],
+                env_feedback=env_feedbacks[i],
+                success_example=success_example_section,
+            )
+            sys_msgs = batch.non_tensor_batch["raw_prompt"][i][:-1]
+            messages.append(sys_msgs + [{"role": "user", "content": cot_text}])
+
+        # Teacher CoT generation: always disable thinking to avoid wasting token budget
+        # on <think> blocks before reaching the required <feedback> tags.
+        teacher_gen_prompt = self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            return_tensors="pt",
+            return_dict=True,
+            continue_final_message=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            max_length=cfg.max_cot_len,
+            padding=True,
+            truncation=True,
+        )
+
+        # Generate k CoTs per sample via teacher vLLM (bs*k total generations).
+        # Direct vLLM server calls bypass AgentLoopManager to avoid re-tokenization issues.
+        prompt_input_ids = teacher_gen_prompt["input_ids"]       # (bs, prompt_len)
+        prompt_attn_mask = teacher_gen_prompt["attention_mask"]  # (bs, prompt_len)
+
+        temperature = float(OmegaConf.select(self.config, "teacher.rollout.temperature", default=0.7))
+        top_p = float(OmegaConf.select(self.config, "teacher.rollout.top_p", default=0.9))
+        gen_sampling_params = {
+            "temperature": temperature,
+            "top_p": top_p,
+            "max_tokens": cfg.max_cot_len,
+        }
+
+        assert self.teacher_async_rollout_manager is not None, (
+            "teacher_async_rollout_manager must be initialised for sdpo_cot CoT generation"
+        )
+        self.teacher_async_rollout_manager.wake_up()
+
+        server_handles = self.teacher_async_rollout_manager.server_handles
+        refs = []
+        for i in range(bs):
+            # Strip left-padding before sending to vLLM
+            mask = prompt_attn_mask[i].bool()
+            prompt_ids_i = prompt_input_ids[i][mask].tolist()
+            for j in range(k):
+                server = server_handles[(i * k + j) % len(server_handles)]
+                refs.append(
+                    server.generate.remote(
+                        prompt_ids=prompt_ids_i,
+                        sampling_params=dict(gen_sampling_params),
+                        request_id=uuid.uuid4().hex,
+                    )
+                )
+        token_outputs = ray.get(refs)  # list[TokenOutput], bs*k items (order: i=0,j=0..k-1, i=1,j=0..k-1, ...)
+
+        self.teacher_async_rollout_manager.sleep()
+
+        # Build fixed-size CoT response tensors: (bs*k, max_cot_len)
+        pad_id = self.tokenizer.pad_token_id or 0
+        max_resp = cfg.max_cot_len
+        responses_t = torch.full((bs * k, max_resp), pad_id, dtype=torch.long)
+        response_mask_t = torch.zeros(bs * k, max_resp, dtype=torch.long)
+        for idx, tok_out in enumerate(token_outputs):
+            resp = tok_out.token_ids[:max_resp]
+            rlen = len(resp)
+            responses_t[idx, :rlen] = torch.tensor(resp, dtype=torch.long)
+            response_mask_t[idx, :rlen] = 1
+
+        # Decode all bs*k CoT texts
+        teacher_cot_texts = [
+            self.tokenizer.decode(responses_t[idx], skip_special_tokens=True)
+            for idx in range(bs * k)
+        ]
+
+        # Extract structured <feedback>...</feedback> from each CoT.
+        # CoTs that fail extraction are excluded from inner-loop distillation (mask=0)
+        # and receive reward=0.0 in the outer-loop RL signal.
+        import re as _re
+        _PLACEHOLDER_FRAGMENTS = [
+            "your concise review and guidance here",
+            "[your concise",
+            "concise review and guidance here",
+        ]
+        def _extract_feedback(text: str):
+            m = _re.search(r'<feedback>(.*?)</feedback>', text, _re.DOTALL | _re.IGNORECASE)
+            if m:
+                content = m.group(1).strip()
+                # Reject if too short or if the model just echoed the template placeholder
+                if len(content) < 20:
+                    return None
+                low = content.lower()
+                if any(p in low for p in _PLACEHOLDER_FRAGMENTS):
+                    return None
+                # Reject if the extracted content appears again after the first </feedback>
+                # (indicates repetitive looping generation)
+                tail = text[m.end():]
+                if content.lower()[:80] in tail.lower():
+                    return None
+                return content
+            return None
+
+        extracted_feedbacks = [_extract_feedback(t) for t in teacher_cot_texts]
+        extraction_success = [f is not None for f in extracted_feedbacks]  # (bs*k,)
+        n_extracted = sum(extraction_success)
+        successfully_extracted_ratio = n_extracted / max(bs * k, 1)
+
+        # Build bs*k reprompt messages: [prompt_i + CoT_{i,j} + student_response_i]
+        student_response = batch.batch["responses"].cpu()    # (bs, resp_len)
+        student_resp_mask = batch.batch["response_mask"].cpu()  # (bs, resp_len)
+
+        # Determine task type from data_source to adjust reprompt wording.
+        data_sources = batch.non_tensor_batch.get("data_source", None)
+        _first_source = data_sources[0] if data_sources is not None and len(data_sources) > 0 else ""
+        _is_code_task = isinstance(_first_source, str) and any(
+            kw in _first_source.lower() for kw in ("code", "livecodebench", "humaneval")
+        )
+
+        reprompt_messages = []
+        for i in range(bs):
+            for j in range(k):
+                idx = i * k + j
+                sys_msgs = batch.non_tensor_batch["raw_prompt"][i][:-1]
+                # Use the extracted <feedback> block for cleaner reprompt when available
+                cot_for_reprompt = extracted_feedbacks[idx] if extraction_success[idx] else teacher_cot_texts[idx]
+                if _is_code_task:
+                    reprompt_content = (
+                        f"{prompt_texts[i]}\n\n"
+                        f"Here is a review and guidance for your solution:\n{cot_for_reprompt}\n\n"
+                        f"Correctly solve the original question."
+                    )
+                else:
+                    reprompt_content = (
+                        f"{prompt_texts[i]}\n\n"
+                        f"Here is a review and guidance for this problem:\n{cot_for_reprompt}\n\n"
+                        f"Correctly solve the original question."
+                    )
+                reprompt_messages.append(sys_msgs + [{"role": "user", "content": reprompt_content}])
+
+        student_enable_thinking = (
+            self.config.data.apply_chat_template_kwargs.get("enable_thinking", True)
+            if self.config.data.apply_chat_template_kwargs
+            else True
+        )
+        reprompt_tokenized = self.tokenizer.apply_chat_template(
+            reprompt_messages,
+            tokenize=True,
+            return_tensors="pt",
+            return_dict=True,
+            continue_final_message=False,
+            add_generation_prompt=True,
+            enable_thinking=student_enable_thinking,
+            max_length=cfg.max_reprompt_len,
+            padding=True,
+            truncation=True,
+        )
+        reprompt_ids = reprompt_tokenized["input_ids"]        # (bs*k, reprompt_len)
+        reprompt_attn = reprompt_tokenized["attention_mask"]  # (bs*k, reprompt_len)
+
+        # Repeat student responses k times to match bs*k reprompt batch
+        student_resp_rep = student_response.repeat_interleave(k, dim=0)   # (bs*k, resp_len)
+        student_mask_rep = student_resp_mask.repeat_interleave(k, dim=0)  # (bs*k, resp_len)
+
+        teacher_distill_ids = torch.cat([reprompt_ids, student_resp_rep], dim=1)    # (bs*k, reprompt+resp)
+        teacher_distill_attn = torch.cat([reprompt_attn, student_mask_rep], dim=1)  # (bs*k, reprompt+resp)
+
+        teacher_compute_batch = DataProto.from_dict(
+            tensors={
+                "input_ids": teacher_distill_ids,
+                "attention_mask": teacher_distill_attn,
+                "position_ids": compute_position_id_with_mask(teacher_distill_attn),
+                "responses": student_resp_rep,
+                "response_mask": student_mask_rep,
+            }
+        )
+        teacher_compute_batch.meta_info["temperature"] = 1.0
+        teacher_compute_batch.meta_info["pad_token_id"] = self.tokenizer.pad_token_id
+
+        # Compute log P_teacher(student_response | prompt + CoT_j) for all bs*k pairs
+        teacher_log_prob_output = self.teacher_wg.compute_log_prob(teacher_compute_batch)
+        teacher_log_probs_per_cot = teacher_log_prob_output.batch["old_log_probs"]  # (bs*k, resp_len)
+
+        # Average over k for inner loop: (bs, resp_len)
+        teacher_log_probs_avg = teacher_log_probs_per_cot.view(bs, k, -1).mean(dim=1)  # (bs, resp_len)
+
+        # cot_input_ids for outer loop = [cot_prompt + CoT] (bs*k,)
+        prompt_input_ids_rep = prompt_input_ids.repeat_interleave(k, dim=0)  # (bs*k, prompt_len)
+        prompt_attn_mask_rep = prompt_attn_mask.repeat_interleave(k, dim=0)  # (bs*k, prompt_len)
+        full_input_ids = torch.cat([prompt_input_ids_rep, responses_t], dim=1)   # (bs*k, prompt+cot)
+        full_attn_mask = torch.cat([prompt_attn_mask_rep, response_mask_t], dim=1)  # (bs*k, prompt+cot)
+
+        metrics = {
+            "cot_teacher/cot_len_mean": response_mask_t.float().sum(-1).mean().item(),
+            "cot_teacher/teacher_rollout_k": k,
+            "cot_teacher/successfully_extracted": successfully_extracted_ratio,
+        }
+
+        # batch tensors are (bs*k,); per-bs and averaged data go in meta_info
+        cot_data = DataProto.from_dict(
+            tensors={
+                "cot_responses": responses_t,        # (bs*k, cot_len)
+                "cot_response_mask": response_mask_t, # (bs*k, cot_len)
+                "cot_input_ids": full_input_ids,      # (bs*k, prompt+cot)
+                "cot_attention_mask": full_attn_mask,  # (bs*k, prompt+cot)
+            }
+        )
+        cot_data.meta_info["teacher_log_probs_avg"] = teacher_log_probs_avg      # (bs, resp_len)
+        cot_data.meta_info["teacher_log_probs_per_cot"] = teacher_log_probs_per_cot  # (bs*k, resp_len)
+        cot_data.meta_info["student_resp_mask"] = student_resp_mask              # (bs, resp_len)
+        cot_data.meta_info["teacher_rollout_k"] = k
+        cot_data.meta_info["original_batch_size"] = bs
+
+        # Pre-compute per-CoT min-max normalized rewards (bs, k) for rollout logging and outer loop.
+        # raw_reward[i,j] ∈ [0,1]: relative quality of CoT j among the k CoTs for sample i.
+        # CoTs that failed <feedback> extraction are forced to 0.0 regardless of log prob.
+        # Normalization is performed only among successfully extracted CoTs within each group.
+        sample_rewards = reward_tensor.sum(-1)  # (bs,)
+        success_threshold = 0.5
+        resp_mask_rep = student_resp_mask.repeat_interleave(k, dim=0).float()          # (bs*k, resp_len)
+        seq_lp = (teacher_log_probs_per_cot * resp_mask_rep).sum(dim=1).view(bs, k)   # (bs, k)
+        extraction_success_t = torch.tensor(extraction_success, dtype=torch.bool).view(bs, k)  # (bs, k)
+        raw_rewards = torch.zeros(bs, k, dtype=torch.float32)
+
+        cot_reward_mode = cfg.cot_reward_mode  # "log_prob" | "prob_ratio" | "reverse_kl"
+
+        if cot_reward_mode in ("prob_ratio", "reverse_kl"):
+            # Both modes need student baseline log probs: log P_student(response | prompt)
+            student_old_lp = batch.batch["old_log_probs"].cpu()  # (bs, resp_len)
+            n_resp_tokens = student_resp_mask.float().sum(dim=1).clamp(min=1.0)  # (bs,)
+            student_seq_lp = (student_old_lp * student_resp_mask.float()).sum(dim=1)  # (bs,)
+
+        if cot_reward_mode == "prob_ratio":
+            # ratio[i,j] = exp(log P_teacher(resp|prompt+CoT_j) - log P_student(resp|prompt))
+            # If student correct: higher ratio → better CoT → normalize to [0,1]
+            # If student wrong:   higher ratio → worse CoT → normalize and apply (1-x)
+            ratio = torch.exp(seq_lp - student_seq_lp.unsqueeze(1))  # (bs, k)
+            for _i in range(bs):
+                success_mask_i = extraction_success_t[_i]
+                n_ok = success_mask_i.sum().item()
+                if n_ok == 0:
+                    pass
+                elif n_ok == 1:
+                    raw_rewards[_i][success_mask_i] = 1.0
+                else:
+                    vals_ok = ratio[_i][success_mask_i]
+                    v_min, v_max = vals_ok.min(), vals_ok.max()
+                    normalized = (vals_ok - v_min) / (v_max - v_min + 1e-8)
+                    if sample_rewards[_i] >= success_threshold:
+                        raw_rewards[_i][success_mask_i] = normalized
+                    else:
+                        raw_rewards[_i][success_mask_i] = 1.0 - normalized
+
+        elif cot_reward_mode == "reverse_kl":
+            # kl_approx[i,j] ≈ mean_t[log P_student(t) - log P_teacher(t|CoT_j)]
+            # = (student_seq_lp[i] - seq_lp[i,j]) / n_tokens[i]
+            # If student correct: low KL → good CoT → normalize and apply (1-x)
+            # If student wrong:   high KL → good CoT (push distribution change) → normalize directly
+            teacher_seq_lp_mean = seq_lp / n_resp_tokens.unsqueeze(1)  # (bs, k)
+            student_seq_lp_mean = student_seq_lp / n_resp_tokens       # (bs,)
+            kl_approx = student_seq_lp_mean.unsqueeze(1) - teacher_seq_lp_mean  # (bs, k)
+            for _i in range(bs):
+                success_mask_i = extraction_success_t[_i]
+                n_ok = success_mask_i.sum().item()
+                if n_ok == 0:
+                    pass
+                elif n_ok == 1:
+                    raw_rewards[_i][success_mask_i] = 1.0
+                else:
+                    vals_ok = kl_approx[_i][success_mask_i]
+                    v_min, v_max = vals_ok.min(), vals_ok.max()
+                    normalized = (vals_ok - v_min) / (v_max - v_min + 1e-8)
+                    if sample_rewards[_i] >= success_threshold:
+                        raw_rewards[_i][success_mask_i] = 1.0 - normalized
+                    else:
+                        raw_rewards[_i][success_mask_i] = normalized
+
+        else:  # "log_prob" (default)
+            for _i in range(bs):
+                success_mask_i = extraction_success_t[_i]  # (k,) bool
+                n_ok = success_mask_i.sum().item()
+                if n_ok == 0:
+                    # All failed: leave raw_rewards[_i] as 0.0
+                    pass
+                elif n_ok == 1:
+                    # Single success: give it 1.0 (no relative comparison possible)
+                    raw_rewards[_i][success_mask_i] = 1.0
+                else:
+                    # Multiple successes: normalize only among them; failed remain 0.0
+                    vals = seq_lp[_i].float() if sample_rewards[_i] >= success_threshold else -seq_lp[_i].float()
+                    vals_ok = vals[success_mask_i]
+                    v_min, v_max = vals_ok.min(), vals_ok.max()
+                    normalized = (vals_ok - v_min) / (v_max - v_min + 1e-8)
+                    raw_rewards[_i][success_mask_i] = normalized
+        cot_data.meta_info["raw_rewards"] = raw_rewards  # (bs, k), values in [0, 1]
+        cot_data.meta_info["extraction_success"] = extraction_success_t  # (bs, k) bool
+
+        # Store decoded texts for rollout logging: first CoT per sample (j=0) for concise logs
+        teacher_prompt_texts = [msgs[-1]["content"] for msgs in messages]
+        cot_data.non_tensor_batch["teacher_prompt_texts"] = np.array(teacher_prompt_texts, dtype=object)
+        cot_data.non_tensor_batch["ground_truths"] = np.array(ground_truths, dtype=object)
+        cot_data.non_tensor_batch["env_feedbacks"] = np.array(env_feedbacks, dtype=object)
+        # Save first CoT per sample (index i*k+0) for _save_rollout_samples
+        first_cot_texts = [teacher_cot_texts[i * k] for i in range(bs)]
+        cot_data.non_tensor_batch["teacher_cot_texts"] = np.array(first_cot_texts, dtype=object)
+        # Full bs*k CoT texts available for detailed logging if needed
+        cot_data.non_tensor_batch["teacher_cot_texts_all"] = np.array(teacher_cot_texts, dtype=object)
+        return cot_data, metrics
+
+    def _save_rollout_samples(
+        self,
+        batch: DataProto,
+        reward_tensor: torch.Tensor,
+        cot_data: DataProto,
+    ) -> None:
+        """Save rollout samples to rollout_sample/step_N.jsonl for debugging.
+
+        Each line corresponds to one (student_response, teacher_CoT) pair. For k CoTs per
+        student response, each student sample i produces k lines with teacher_sample_idx 0..k-1.
+        Layout: step, student_sample_idx, teacher_sample_idx, student_prompt, student_response,
+                reward, teacher_prompt, teacher_cot.
+        """
+        import json, os
+
+        exp_name = self.config.trainer.get("experiment_name", "default")
+        save_dir = os.path.join("rollout_sample", exp_name)
+        os.makedirs(save_dir, exist_ok=True)
+        path = os.path.join(save_dir, f"step_{self.global_steps}.jsonl")
+
+        bs = cot_data.meta_info["original_batch_size"]
+        k = cot_data.meta_info["teacher_rollout_k"]
+        rewards = reward_tensor.sum(-1).tolist()  # (bs,)
+
+        student_prompts = [msgs[-1]["content"] for msgs in batch.non_tensor_batch["raw_prompt"]]
+        student_responses = [
+            self.tokenizer.decode(batch.batch["responses"][i], skip_special_tokens=True)
+            for i in range(bs)
+        ]
+        # teacher_prompt_texts: (bs,) — same prompt template for all k CoTs of sample i
+        teacher_prompts = cot_data.non_tensor_batch["teacher_prompt_texts"].tolist()
+        # teacher_cot_texts_all: (bs*k,) — all k CoTs, layout [i*k + j] for sample i, cot j
+        teacher_cots_all = cot_data.non_tensor_batch["teacher_cot_texts_all"].tolist()
+        env_feedbacks_arr = cot_data.non_tensor_batch.get("env_feedbacks", None)
+        env_feedbacks_list = env_feedbacks_arr.tolist() if env_feedbacks_arr is not None else [None] * bs
+        # raw_rewards: (bs, k) min-max normalized per-CoT reward, pre-computed in _generate_teacher_cot
+        raw_rewards = cot_data.meta_info.get("raw_rewards")  # may be None if not sdpo_cot
+        extraction_success_t = cot_data.meta_info.get("extraction_success")  # (bs, k) bool tensor
+
+        with open(path, "w", encoding="utf-8") as f:
+            for i in range(bs):
+                for j in range(k):
+                    extracted = bool(extraction_success_t[i, j].item()) if extraction_success_t is not None else None
+                    record = {
+                        "step": self.global_steps,
+                        "student_sample_idx": i,
+                        "teacher_sample_idx": j,
+                        "student_prompt": student_prompts[i],
+                        "student_response": student_responses[i],
+                        "reward": rewards[i],
+                        "env_feedback": env_feedbacks_list[i],
+                        "teacher_prompt": teacher_prompts[i],
+                        "teacher_cot": teacher_cots_all[i * k + j],
+                        "feedback_extracted": extracted,
+                        "teacher_reward": float(raw_rewards[i, j]) if raw_rewards is not None else None,
+                    }
+                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def _build_cot_distill_batch(
+        self,
+        batch: DataProto,
+        cot_data: DataProto,
+    ) -> tuple[DataProto, dict, int]:
+        """Build student distillation batch from teacher CoT data.
+
+        Two modes (controlled by cfg.use_all_k_cot):
+        - False (default): average k teacher log probs → (bs, resp_len), one distill update.
+          Returns expand_k=1 so training loop uses batch unchanged.
+        - True: use all k teacher log probs → (bs*k, resp_len), k distill updates.
+          Returns expand_k=k so training loop expands batch via repeat_interleave before union.
+
+        Returns:
+            distill_batch: DataProto with teacher_log_probs and self_distillation_mask
+            metrics: dict
+            expand_k: int — 1 for avg mode, k for all-k mode
+        """
+        from verl.utils.config import omega_conf_to_dataclass
+        from verl.workers.config.actor import CoTTeacherConfig
+        _cot_raw = OmegaConf.to_container(self.config.actor_rollout_ref.actor, resolve=True, throw_on_missing=False)
+        cfg = omega_conf_to_dataclass(_cot_raw.get("cot_teacher", {}), CoTTeacherConfig)
+
+        bs = cot_data.meta_info["original_batch_size"]
+        k = cot_data.meta_info["teacher_rollout_k"]
+
+        if cfg.use_all_k_cot and k > 1:
+            # Use all k CoTs: student batch will be expanded k times by caller.
+            # CoTs that failed <feedback> extraction are masked out (self_distillation_mask=0)
+            # so they contribute zero distillation loss in the inner loop.
+            teacher_log_probs = cot_data.meta_info["teacher_log_probs_per_cot"]  # (bs*k, resp_len)
+            extraction_success_t = cot_data.meta_info.get("extraction_success")  # (bs, k) bool
+            if extraction_success_t is not None:
+                self_distillation_mask = extraction_success_t.view(bs * k).float()  # 1.0=ok, 0.0=failed
+            else:
+                self_distillation_mask = torch.ones(bs * k, dtype=torch.float32)
+            expand_k = k
+        else:
+            # Use averaged log probs: one distill update per student response.
+            # Average only over successfully extracted CoTs; if none succeeded, mask out entirely.
+            extraction_success_t = cot_data.meta_info.get("extraction_success")  # (bs, k) bool
+            if extraction_success_t is not None:
+                # Weighted average: only successful CoTs contribute
+                per_cot = cot_data.meta_info["teacher_log_probs_per_cot"]  # (bs*k, resp_len)
+                per_cot_v = per_cot.view(bs, k, -1)                        # (bs, k, resp_len)
+                mask_f = extraction_success_t.float().unsqueeze(-1)         # (bs, k, 1)
+                n_ok = mask_f.sum(dim=1).clamp(min=1)                       # (bs, 1)
+                teacher_log_probs = (per_cot_v * mask_f).sum(dim=1) / n_ok # (bs, resp_len)
+                # Mark sample as masked if zero CoTs succeeded
+                sample_ok = extraction_success_t.any(dim=1).float()         # (bs,)
+                self_distillation_mask = sample_ok
+            else:
+                teacher_log_probs = cot_data.meta_info["teacher_log_probs_avg"]  # (bs, resp_len)
+                self_distillation_mask = torch.ones(bs, dtype=torch.float32)
+            expand_k = 1
+
+        metrics = {
+            "self_distillation/reprompt_sample_fraction": 1.0,
+            "self_distillation/inner_loop_expand_k": expand_k,
+        }
+
+        return DataProto.from_dict(
+            tensors={
+                "teacher_log_probs": teacher_log_probs,
+                "self_distillation_mask": self_distillation_mask,
+            }
+        ), metrics, expand_k
+
+    def _outer_loop_teacher_update(
+        self,
+        cot_data: DataProto,
+        current_avg_reward: float,
+        reward_tensor: torch.Tensor,
+    ) -> dict:
+        """Run outer-loop GRPO update for the teacher.
+
+        For each student response i, teacher generated k CoTs. We compute per-CoT
+        rewards based on log P_teacher(student_response | prompt + CoT_j):
+          - If student was correct (reward >= threshold): raw_j = log P (higher is better)
+          - If student was wrong  (reward < threshold):  raw_j = -log P (higher = more distance)
+        Each group of k values is min-max normalized to [0, 1], then GRPO advantage is
+        applied: advantage_j = (normalized_j - mean) / (std + eps).
+
+        This gives per-CoT gradients that encourage the teacher to generate CoTs that
+        better guide the student toward correct answers.
+        """
+        bs = cot_data.meta_info["original_batch_size"]
+        k = cot_data.meta_info["teacher_rollout_k"]
+
+        # Reuse raw_rewards pre-computed in _generate_teacher_cot (bs, k), values in [0, 1]
+        teacher_log_probs_per_cot = cot_data.meta_info["teacher_log_probs_per_cot"]  # (bs*k, resp_len)
+        student_resp_mask = cot_data.meta_info["student_resp_mask"]                  # (bs, resp_len)
+        resp_mask_rep = student_resp_mask.repeat_interleave(k, dim=0).float()
+        seq_lp = (teacher_log_probs_per_cot * resp_mask_rep).sum(dim=1).view(bs, k)
+        raw_rewards = cot_data.meta_info["raw_rewards"]  # (bs, k), pre-computed
+
+        # GRPO advantage: subtract group mean, divide by group std
+        group_mean = raw_rewards.mean(dim=1, keepdim=True)   # (bs, 1)
+        group_std = raw_rewards.std(dim=1, keepdim=True)      # (bs, 1)
+        advantages = (raw_rewards - group_mean) / (group_std + 1e-8)  # (bs, k)
+        advantages = advantages.view(bs * k)                           # (bs*k,)
+
+        # Build teacher training batch (bs*k,)
+        cot_input_ids = cot_data.batch["cot_input_ids"]          # (bs*k, prompt+cot)
+        cot_attention_mask = cot_data.batch["cot_attention_mask"]  # (bs*k, prompt+cot)
+        cot_responses = cot_data.batch["cot_responses"]            # (bs*k, cot_len)
+        cot_response_mask = cot_data.batch["cot_response_mask"]    # (bs*k, cot_len)
+
+        position_ids = compute_position_id_with_mask(cot_attention_mask)
+        old_log_probs = torch.zeros_like(cot_response_mask, dtype=torch.float32)
+
+        cot_train_batch = DataProto.from_dict(
+            tensors={
+                "input_ids": cot_input_ids,
+                "attention_mask": cot_attention_mask,
+                "position_ids": position_ids,
+                "responses": cot_responses,
+                "response_mask": cot_response_mask,
+                "advantages": advantages,
+                "old_log_probs": old_log_probs,
+            }
+        )
+        cot_train_batch.meta_info["temperature"] = OmegaConf.select(
+            self.config, "teacher.rollout.temperature", default=0.7
+        )
+        cot_train_batch.meta_info["pad_token_id"] = self.tokenizer.pad_token_id
+        cot_train_batch.meta_info["global_token_num"] = torch.sum(cot_attention_mask, dim=-1).tolist()
+
+        teacher_output = self.teacher_wg.update_actor(cot_train_batch)
+
+        self._outer_loop_count += 1
+        self.prev_batch_avg_reward = current_avg_reward
+
+        outer_metrics = {
+            "cot_teacher/outer_loop_count": self._outer_loop_count,
+            "cot_teacher/advantage_mean": advantages.mean().item(),
+            "cot_teacher/advantage_std": advantages.std().item(),
+            "cot_teacher/advantage_min": advantages.min().item(),
+            "cot_teacher/advantage_max": advantages.max().item(),
+            "cot_teacher/raw_reward_mean": raw_rewards.mean().item(),
+            "cot_teacher/seq_lp_mean": seq_lp.mean().item(),
+        }
+        if isinstance(teacher_output, DataProto) and teacher_output.meta_info.get("metrics"):
+            outer_metrics.update(reduce_metrics(teacher_output.meta_info["metrics"]))
+        return outer_metrics
+
     def _get_gen_batch(self, batch: DataProto) -> DataProto:
         reward_model_keys = set({"data_source", "reward_model", "extra_info", "uid", "raw_prompt"}) & batch.non_tensor_batch.keys()
 
@@ -1055,6 +1660,17 @@ class RayPPOTrainer:
             )
             self.resource_pool_to_cls[resource_pool][str(Role.RefPolicy)] = ref_policy_cls
 
+        # create teacher worker for SDPO-CoT (independent worker on separate GPUs)
+        if Role.Teacher in self.role_worker_mapping:
+            resource_pool = self.resource_pool_manager.get_resource_pool(Role.Teacher)
+            teacher_cls = RayClassWithInitArgs(
+                cls=self.role_worker_mapping[Role.Teacher],
+                config=self.config.teacher,
+                # Use "actor_rollout" so teacher has both FSDP (update) and vLLM (generate_sequences)
+                role="actor_rollout",
+            )
+            self.resource_pool_to_cls[resource_pool][str(Role.Teacher)] = teacher_cls
+
         # create a reward model if reward_fn is None
         # for legacy discriminative reward model, we create a reward model worker here
         # for reward loop discriminative reward model, we create a reward loop manager here
@@ -1148,6 +1764,11 @@ class RayPPOTrainer:
             self.rm_wg = all_wg[str(Role.RewardModel)]
             self.rm_wg.init_model()
 
+        # initialize teacher worker for SDPO-CoT
+        if Role.Teacher in self.role_worker_mapping and str(Role.Teacher) in all_wg:
+            self.teacher_wg = all_wg[str(Role.Teacher)]
+            self.teacher_wg.init_model()
+
         # we should create rollout at the end so that vllm can have a better estimation of kv cache memory
         self.actor_rollout_wg = all_wg[str(actor_role)]
         self.actor_rollout_wg.init_model()
@@ -1176,6 +1797,24 @@ class RayPPOTrainer:
             worker_group=self.actor_rollout_wg,
             rm_resource_pool=rm_resource_pool,
         )
+
+        # Create AgentLoopManager for the teacher (SDPO-CoT) so the teacher's vLLM
+        # HTTP server is properly initialized and generate_sequences works.
+        if self.teacher_wg is not None and hasattr(self.config, "teacher"):
+            from omegaconf import open_dict
+            teacher_global_cfg = OmegaConf.create(
+                OmegaConf.to_container(self.config, resolve=True, throw_on_missing=False)
+            )
+            teacher_n_gpus = OmegaConf.select(self.config, "teacher.n_gpus_per_node",
+                                               default=self.config.trainer.n_gpus_per_node)
+            with open_dict(teacher_global_cfg):
+                teacher_global_cfg.actor_rollout_ref = teacher_global_cfg.teacher
+                teacher_global_cfg.trainer.n_gpus_per_node = teacher_n_gpus
+                teacher_global_cfg.reward_model.enable = False
+            self.teacher_async_rollout_manager = AgentLoopManager(
+                config=teacher_global_cfg,
+                worker_group=self.teacher_wg,
+            )
 
     def _save_checkpoint(self):
         from verl.utils.fs import local_mkdir_safe
@@ -1784,14 +2423,55 @@ class RayPPOTrainer:
                             reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
                         batch.batch["token_level_scores"] = reward_tensor
 
-                        self_distillation_data = self._maybe_build_self_distillation_batch(batch, reward_tensor, reward_extra_infos_dict)
-                        if self_distillation_data is not None:
-                            self_distillation_batch, self_distillation_metrics = self_distillation_data
-                            batch = batch.union(self_distillation_batch)
-                            metrics.update(self_distillation_metrics)
+                        _sdpo_cot_expand_k = 1  # used below when writing reward_extra_infos_dict
+                        _loss_mode = self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla")
+                        if _loss_mode == "sdpo_cot" and self.teacher_wg is not None:
+                            # SDPO-CoT: teacher actively generates k CoTs for every student response
+                            with marked_timer("teacher_cot", timing_raw, color="magenta"):
+                                cot_data, cot_metrics = self._generate_teacher_cot(batch, reward_tensor, reward_extra_infos_dict)
+                                metrics.update(cot_metrics)
+                                self._save_rollout_samples(batch, reward_tensor, cot_data)
+                                distill_batch, distill_metrics, expand_k = self._build_cot_distill_batch(batch, cot_data)
+                                _sdpo_cot_expand_k = expand_k  # save for reward_extra_infos_dict repeat below
+                                if expand_k > 1:
+                                    # use_all_k_cot=True: expand student batch to (bs*k,) to match distill batch
+                                    batch = batch.repeat(repeat_times=expand_k, interleave=True)
+                                batch = batch.union(distill_batch)
+                                metrics.update(distill_metrics)
+
+                            # Outer loop: update teacher every outer_loop_interval inner steps
+                            from verl.utils.config import omega_conf_to_dataclass
+                            from verl.workers.config.actor import CoTTeacherConfig
+                            _cot_raw = OmegaConf.to_container(self.config.actor_rollout_ref.actor, resolve=True, throw_on_missing=False)
+                            _cot_cfg = omega_conf_to_dataclass(_cot_raw.get("cot_teacher", {}), CoTTeacherConfig)
+                            self.inner_loop_step_counter += 1
+                            if self.inner_loop_step_counter % _cot_cfg.outer_loop_interval == 0:
+                                current_avg_reward = reward_tensor.sum(-1).mean().item()
+                                with marked_timer("teacher_outer_loop", timing_raw, color="cyan"):
+                                    outer_metrics = self._outer_loop_teacher_update(
+                                        cot_data, current_avg_reward, reward_tensor
+                                    )
+                                    metrics.update(outer_metrics)
+                        else:
+                            # Standard SDPO or vanilla: use historical rollout for self-distillation
+                            self_distillation_data = self._maybe_build_self_distillation_batch(
+                                batch, reward_tensor, reward_extra_infos_dict
+                            )
+                            if self_distillation_data is not None:
+                                self_distillation_batch, self_distillation_metrics = self_distillation_data
+                                batch = batch.union(self_distillation_batch)
+                                metrics.update(self_distillation_metrics)
 
                         if reward_extra_infos_dict:
-                            batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
+                            updated_extra = {}
+                            for _k, _v in reward_extra_infos_dict.items():
+                                _arr = np.array(_v)
+                                if _sdpo_cot_expand_k > 1:
+                                    # batch was repeated _sdpo_cot_expand_k times (interleave=True);
+                                    # repeat extra info arrays to match the expanded batch size
+                                    _arr = np.repeat(_arr, _sdpo_cot_expand_k, axis=0)
+                                updated_extra[_k] = _arr
+                            batch.non_tensor_batch.update(updated_extra)
 
                         # compute rewards. apply_kl_penalty if available
                         if self.config.algorithm.use_kl_in_reward:
@@ -1910,6 +2590,16 @@ class RayPPOTrainer:
                 )
                 # collect metrics
                 metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
+
+                # batch-level solve statistics using original reward_tensor (before any expansion)
+                _sample_rewards = reward_tensor.sum(-1)  # (bs,) scalar reward per sample
+                _rollout_n = self.config.actor_rollout_ref.rollout.n
+                _num_prompts = _sample_rewards.shape[0] // _rollout_n
+                _grouped = _sample_rewards[:_num_prompts * _rollout_n].view(_num_prompts, _rollout_n)
+                metrics["batch/batch_solved"] = (_sample_rewards >= 0.5).float().mean().item()
+                metrics["batch/batch_solved_none"] = int((_grouped.max(dim=1).values < 0.5).sum().item())
+                metrics["batch/batch_solved_all"] = int((_grouped.min(dim=1).values >= 0.5).sum().item())
+
                 metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
                 # TODO: implement actual tflpo and theoretical tflpo
                 n_gpus = self.resource_pool_manager.get_n_gpus()

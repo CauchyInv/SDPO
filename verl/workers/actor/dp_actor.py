@@ -681,15 +681,24 @@ class DataParallelPPOActor(BasePPOActor):
         pad_token_id = data.meta_info.get("pad_token_id", 0)
         loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
 
-        self_distillation_enabled = loss_mode == "sdpo"
+        self_distillation_enabled = loss_mode in ("sdpo", "sdpo_cot")
+        # sdpo_cot: teacher log probs are pre-computed by teacher_wg.compute_log_prob() and
+        # embedded in the batch, so no teacher forward pass is needed in this worker.
+        cot_teacher_enabled = loss_mode == "sdpo_cot"
         self_distillation_cfg = getattr(self.config, "self_distillation", None)
         if self_distillation_enabled:
-            self_distillation_required_keys = {
-                "teacher_input_ids",
-                "teacher_attention_mask",
-                "teacher_position_ids",
-                "self_distillation_mask",
-            }
+            if cot_teacher_enabled:
+                self_distillation_required_keys = {
+                    "self_distillation_mask",
+                    "teacher_log_probs",
+                }
+            else:
+                self_distillation_required_keys = {
+                    "teacher_input_ids",
+                    "teacher_attention_mask",
+                    "teacher_position_ids",
+                    "self_distillation_mask",
+                }
             assert self_distillation_required_keys.issubset(set(data.batch.keys())), f"Missing required keys: {self_distillation_required_keys - set(data.batch.keys())}"
 
         select_keys = [
@@ -707,6 +716,11 @@ class DataParallelPPOActor(BasePPOActor):
             select_keys.append("ref_log_prob")
         if self_distillation_enabled:
             select_keys.extend(list(self_distillation_required_keys))
+            if cot_teacher_enabled:
+                # Optionally include full-logit or top-k teacher log probs if present
+                for optional_key in ("teacher_all_log_probs", "teacher_topk_log_probs"):
+                    if optional_key in data.batch.keys():
+                        select_keys.append(optional_key)
         # Include pre-computed IS weights if present in batch
         # Weights are computed centrally in trainer and added to batch when algorithm.rollout_is=True
         if "rollout_is_weights" in data.batch.keys():
@@ -806,30 +820,37 @@ class DataParallelPPOActor(BasePPOActor):
                     rollout_is_weights = model_inputs.get("rollout_is_weights", None)
 
                     if self_distillation_enabled:
-                        teacher_inputs = {
-                            "responses": model_inputs["responses"],
-                            "input_ids": model_inputs["teacher_input_ids"],
-                            "attention_mask": model_inputs["teacher_attention_mask"],
-                            "position_ids": model_inputs["teacher_position_ids"],
-                        }
-                        teacher_model = self.teacher_module or self.actor_module
-                        if teacher_regularization == "trust-region" and (
-                            self.teacher_module is None or self.teacher_module is self.actor_module
-                        ):
-                            raise ValueError("trust-region teacher requires a separate teacher_module in the actor worker.")
-                        with torch.no_grad():
-                            teacher_outputs = self._forward_micro_batch(
-                                teacher_inputs,
-                                temperature=temperature,
-                                calculate_entropy=False,
-                                return_all_logps=return_all_logps,
-                                distill_topk=distill_topk,
-                                topk_indices=student_topk_indices,
-                                module=teacher_model,
-                            )
-                        teacher_log_prob = teacher_outputs["log_probs"]
-                        teacher_all_logps = teacher_outputs.get("all_logps") if return_all_logps else None
-                        teacher_topk_logps = teacher_outputs.get("topk_logps") if distill_topk else None
+                        if cot_teacher_enabled:
+                            # sdpo_cot: teacher log probs pre-computed by teacher_wg.compute_log_prob()
+                            teacher_log_prob = model_inputs["teacher_log_probs"]
+                            teacher_all_logps = model_inputs.get("teacher_all_log_probs")
+                            teacher_topk_logps = model_inputs.get("teacher_topk_log_probs")
+                        else:
+                            # sdpo: teacher forward pass in this worker (original SDPO path)
+                            teacher_inputs = {
+                                "responses": model_inputs["responses"],
+                                "input_ids": model_inputs["teacher_input_ids"],
+                                "attention_mask": model_inputs["teacher_attention_mask"],
+                                "position_ids": model_inputs["teacher_position_ids"],
+                            }
+                            teacher_model = self.teacher_module or self.actor_module
+                            if teacher_regularization == "trust-region" and (
+                                self.teacher_module is None or self.teacher_module is self.actor_module
+                            ):
+                                raise ValueError("trust-region teacher requires a separate teacher_module in the actor worker.")
+                            with torch.no_grad():
+                                teacher_outputs = self._forward_micro_batch(
+                                    teacher_inputs,
+                                    temperature=temperature,
+                                    calculate_entropy=False,
+                                    return_all_logps=return_all_logps,
+                                    distill_topk=distill_topk,
+                                    topk_indices=student_topk_indices,
+                                    module=teacher_model,
+                                )
+                            teacher_log_prob = teacher_outputs["log_probs"]
+                            teacher_all_logps = teacher_outputs.get("all_logps") if return_all_logps else None
+                            teacher_topk_logps = teacher_outputs.get("topk_logps") if distill_topk else None
                         pg_loss, pg_metrics = compute_self_distillation_loss(
                             student_log_probs=log_prob,
                             teacher_log_probs=teacher_log_prob,

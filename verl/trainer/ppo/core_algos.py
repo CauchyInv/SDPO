@@ -1188,6 +1188,50 @@ def compute_self_distillation_loss(
     return loss, metrics
 
 
+@register_policy_loss("reinforce_pp")  # type: ignore[arg-type]
+def compute_reinforce_pp_loss(
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    **kwargs,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """REINFORCE++ loss for teacher outer loop in SDPO-CoT.
+
+    Requires k >= 1 CoT samples per prompt (teacher_rollout_k >= 1 in CoTTeacherConfig).
+    Uses raw reward directly as advantage — no group mean subtraction, no normalization.
+    This is distinct from REINFORCE++-baseline (which subtracts the group mean, like GRPO).
+
+    loss = -reward * log_prob(CoT), averaged over valid tokens.
+
+    Args:
+        log_prob: Current policy log-probabilities on CoT tokens, shape (bs, seq_len).
+        advantages: Raw reward values broadcast to each sample, shape (bs,) or (bs, seq_len).
+        response_mask: CoT token mask, shape (bs, seq_len).
+        loss_agg_mode: Loss aggregation mode (default "token-mean").
+        **kwargs: Absorb unused keyword arguments from unified policy loss call interface.
+
+    Returns:
+        loss: Scalar REINFORCE++ loss.
+        metrics: Dict with reward_mean, reward_std.
+    """
+    if advantages.dim() == 1:
+        advantages = advantages.unsqueeze(1)  # (bs,) -> (bs, 1) for broadcasting
+    per_token_loss = -advantages * log_prob  # (bs, seq_len)
+    loss = agg_loss(
+        loss_mat=per_token_loss,
+        loss_mask=response_mask,
+        loss_agg_mode=loss_agg_mode,
+        batch_num_tokens=response_mask.sum().clamp(min=1.0),
+    )
+    adv_flat = advantages.squeeze(1) if advantages.dim() == 2 else advantages
+    metrics = {
+        "teacher/reward_mean": adv_flat.mean().item(),
+        "teacher/reward_std": adv_flat.std().item() if adv_flat.numel() > 1 else 0.0,
+    }
+    return loss, metrics
+
+
 @deprecated("verl.trainer.ppo.core_algos.compute_policy_loss_vanilla")
 def compute_policy_loss(
     old_log_prob,
