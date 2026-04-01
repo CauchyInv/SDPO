@@ -91,6 +91,11 @@ class SelfDistillationConfig(BaseConfig):
     )
     include_environment_feedback: bool = False
     environment_feedback_only_without_solution: bool = False
+    # Process-correctness advantage reshaping (sdpo-adv-reshape)
+    adv_reshape: bool = False
+    adv_reshape_beta: float = 0.9        # EMA decay β for causal process-correctness τ_t
+    adv_reshape_alpha: float = 1.0       # α in f(τ) = 5^tanh(α·τ); α=1.0 covers [0.2,5] for z-scored input
+    adv_reshape_total_clip: Optional[float] = None  # Optional combined clip for IS × f(τ); None = no clip
 
     def __post_init__(self):
         if not 0.0 <= self.alpha <= 1.0:
@@ -111,6 +116,12 @@ class SelfDistillationConfig(BaseConfig):
             )
         if self.is_clip is not None and self.is_clip <= 0:
             raise ValueError(f"self_distillation.is_clip must be positive, got {self.is_clip}")
+        if not 0.0 <= self.adv_reshape_beta < 1.0:
+            raise ValueError(f"self_distillation.adv_reshape_beta must be in [0, 1), got {self.adv_reshape_beta}")
+        if self.adv_reshape_alpha <= 0:
+            raise ValueError(f"self_distillation.adv_reshape_alpha must be positive, got {self.adv_reshape_alpha}")
+        if self.adv_reshape_total_clip is not None and self.adv_reshape_total_clip <= 0:
+            raise ValueError(f"self_distillation.adv_reshape_total_clip must be positive, got {self.adv_reshape_total_clip}")
 
 
 @dataclass
@@ -171,6 +182,24 @@ class CoTTeacherConfig(BaseConfig):
     improvement_metric: str = "delta_reward_vs_prev"
     cot_reward_mode: str = "log_prob"
 
+    # === Repair-teacher mode (use_repair_teacher=True) ===
+    use_repair_teacher: bool = False
+    # How to include the successful solution in teacher prompt:
+    #   "full": full response text
+    #   "code_only": extract first ```python...``` block, fallback to full if none found
+    success_solution_mode: str = "code_only"
+    # How to include the student's attempt in teacher prompt:
+    #   "full": full response text
+    #   "code_only": extract first ```python...``` block, fallback to full if none found
+    student_attempt_mode: str = "code_only"
+    # Inner loop distillation selection:
+    #   "correct_only": use a random teacher CoT with execution reward=1.0; mask=0 if none
+    #   "always_distill": use the teacher CoT with highest execution reward (break ties randomly)
+    distill_mode: str = "correct_only"
+    # Whether to also do GRPO on the student (in addition to distillation).
+    # If False, student advantages are zeroed so only distillation contributes gradient.
+    grpo_student: bool = True
+
     def __post_init__(self):
         if self.teacher_rollout_k < 1:
             raise ValueError(f"cot_teacher.teacher_rollout_k must be >= 1, got {self.teacher_rollout_k}")
@@ -186,6 +215,15 @@ class CoTTeacherConfig(BaseConfig):
                 f"cot_teacher.cot_reward_mode must be one of {valid_reward_modes}, "
                 f"got {self.cot_reward_mode}"
             )
+        if self.use_repair_teacher:
+            valid_solution_modes = ["full", "code_only"]
+            if self.success_solution_mode not in valid_solution_modes:
+                raise ValueError(f"success_solution_mode must be one of {valid_solution_modes}")
+            if self.student_attempt_mode not in valid_solution_modes:
+                raise ValueError(f"student_attempt_mode must be one of {valid_solution_modes}")
+            valid_distill_modes = ["correct_only", "always_distill"]
+            if self.distill_mode not in valid_distill_modes:
+                raise ValueError(f"distill_mode must be one of {valid_distill_modes}")
 
 
 @dataclass
@@ -225,7 +263,8 @@ class PolicyLossConfig(BaseConfig):
 
     Args:
         loss_mode (str): Loss function mode. Options: 'vanilla', 'clip-cov', 'kl-cov', 'gpg', 'sdpo',
-            'sdpo_cot' (student in CoT-teacher setting), 'reinforce_pp' (teacher outer loop).
+            'sdpo_cot' (student in CoT-teacher setting), 'reinforce_pp' (teacher outer loop),
+            'sdpo_grpo_mix' (weighted sum of SDPO reverse-KL and GRPO policy gradient).
         clip_cov_ratio (float): Ratio of tokens to be clipped for clip-cov loss.
         clip_cov_lb (float): Lower bound for clip-cov loss.
         clip_cov_ub (float): Upper bound for clip-cov loss.

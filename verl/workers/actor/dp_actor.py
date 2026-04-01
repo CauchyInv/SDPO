@@ -132,7 +132,7 @@ class DataParallelPPOActor(BasePPOActor):
     def _update_teacher(self) -> None:
         self_distillation_cfg = getattr(self.config, "self_distillation", None)
         loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
-        if not self_distillation_cfg or loss_mode != "sdpo":
+        if not self_distillation_cfg or loss_mode not in ("sdpo", "sdpo_grpo_mix"):
             return
         teacher_regularization = getattr(self_distillation_cfg, "teacher_regularization", "ema")
         if teacher_regularization != "ema":
@@ -681,7 +681,7 @@ class DataParallelPPOActor(BasePPOActor):
         pad_token_id = data.meta_info.get("pad_token_id", 0)
         loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
 
-        self_distillation_enabled = loss_mode in ("sdpo", "sdpo_cot")
+        self_distillation_enabled = loss_mode in ("sdpo", "sdpo_cot", "sdpo_grpo_mix")
         # sdpo_cot: teacher log probs are pre-computed by teacher_wg.compute_log_prob() and
         # embedded in the batch, so no teacher forward pass is needed in this worker.
         cot_teacher_enabled = loss_mode == "sdpo_cot"
@@ -851,22 +851,52 @@ class DataParallelPPOActor(BasePPOActor):
                             teacher_log_prob = teacher_outputs["log_probs"]
                             teacher_all_logps = teacher_outputs.get("all_logps") if return_all_logps else None
                             teacher_topk_logps = teacher_outputs.get("topk_logps") if distill_topk else None
-                        pg_loss, pg_metrics = compute_self_distillation_loss(
-                            student_log_probs=log_prob,
-                            teacher_log_probs=teacher_log_prob,
-                            response_mask=response_mask,
-                            self_distillation_config=self_distillation_cfg,
-                            old_log_probs=old_log_prob,
-                            student_all_log_probs=student_all_logps,
-                            teacher_all_log_probs=teacher_all_logps,
-                            student_topk_log_probs=student_topk_logps,
-                            teacher_topk_log_probs=teacher_topk_logps,
-                            self_distillation_mask=self_distillation_mask,
-                            loss_agg_mode=loss_agg_mode,
-                            rollout_is_weights=rollout_is_weights,
-                        )
-
+                        pg_metrics = {}
                         pg_metrics["self_distillation/empty_target_batch"] = self_distillation_mask.sum().item() == 0
+
+                        if loss_mode == "sdpo_grpo_mix":
+                            # GRPO with mixed log ratio:
+                            #   log_ratio      = log p - log p_old          (standard GRPO reference)
+                            #   log_ratio_ts   = log p - log p_teacher       (reverse-KL, teacher as reference)
+                            #   log_ratio_eff  = α * log_ratio + (1-α) * log_ratio_ts
+                            #                  = log p - [α*log p_old + (1-α)*log p_teacher]
+                            # For samples without teacher context (self_distillation_mask=0),
+                            # fall back to standard GRPO (α=1).
+                            alpha = self_distillation_cfg.alpha
+                            log_ratio = log_prob - old_log_prob           # (bs, seq_len)
+                            log_ratio_ts = log_prob - teacher_log_prob    # (bs, seq_len)
+                            log_ratio_mixed = alpha * log_ratio + (1.0 - alpha) * log_ratio_ts
+
+                            has_teacher = self_distillation_mask.float().unsqueeze(1)  # (bs, 1)
+                            log_ratio_eff = has_teacher * log_ratio_mixed + (1.0 - has_teacher) * log_ratio
+
+                            grpo_losses = -advantages * log_ratio_eff     # (bs, seq_len)
+                            if rollout_is_weights is not None:
+                                grpo_losses = grpo_losses * rollout_is_weights
+                            pg_loss = agg_loss(
+                                loss_mat=grpo_losses,
+                                loss_mask=response_mask,
+                                loss_agg_mode=loss_agg_mode,
+                            )
+                            pg_metrics["actor/sdpo_grpo_mix/alpha"] = alpha
+                            pg_metrics["actor/sdpo_grpo_mix/has_teacher_frac"] = has_teacher.mean().item()
+                        else:
+                            pg_loss, sdpo_metrics = compute_self_distillation_loss(
+                                student_log_probs=log_prob,
+                                teacher_log_probs=teacher_log_prob,
+                                response_mask=response_mask,
+                                self_distillation_config=self_distillation_cfg,
+                                old_log_probs=old_log_prob,
+                                student_all_log_probs=student_all_logps,
+                                teacher_all_log_probs=teacher_all_logps,
+                                student_topk_log_probs=student_topk_logps,
+                                teacher_topk_log_probs=teacher_topk_logps,
+                                self_distillation_mask=self_distillation_mask,
+                                loss_agg_mode=loss_agg_mode,
+                                rollout_is_weights=rollout_is_weights,
+                            )
+                            pg_metrics.update(sdpo_metrics)
+
                         micro_batch_metrics.update(pg_metrics)
                     else:
                         # gpg -> verl.trainer.ppo.core_algos.compute_policy_loss_gpg

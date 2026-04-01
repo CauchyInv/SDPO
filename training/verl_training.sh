@@ -5,7 +5,7 @@ export PYTHONBUFFERED=1
 # export RAY_DEBUG=1
 ulimit -c 0
 
-export WANDB_ENTITY="sample-efficient-rlvr" # team
+export WANDB_ENTITY="offlinerainbow"
 export EXPERIMENT=${1:-"experiment"}
 CONFIG_NAME=${2:-"ppo_trainer"}
 export TASK=${3:-"datasets/ttcs/lasgroup_verifiable-corpus_math-ai_math500_1000"}

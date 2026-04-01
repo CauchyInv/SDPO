@@ -66,30 +66,28 @@ class Tracking:
             import os
 
             import wandb
-            # === 插入调试打印开始 ===
-            print("="*50)
-            print("DEBUG: Checking Proxy Environment Variables...")
-            proxy_vars = [
-                "http_proxy", "https_proxy", "all_proxy", 
-                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"
-            ]
-            for var in proxy_vars:
-                value = os.environ.get(var, "NOT SET")
-                print(f"  {var}: {value}")
-            
-            # 同时检查你脚本里设置的关键变量
-            print(f"  WANDB_BASE_URL: {os.environ.get('WANDB_BASE_URL', 'NOT SET')}")
-            print(f"  WANDB_PROJECT: {project_name}")
-            print("="*50)
-            # === 插入调试打印结束 ===
-            settings = None
+            # Explicitly login with API key to ensure Ray workers use the correct credentials
+            api_key = os.environ.get("WANDB_API_KEY")
+            wandb_host = os.environ.get("WANDB_BASE_URL")
+            if api_key:
+                wandb.login(key=api_key, host=wandb_host, relogin=True)
+            # Always disable wandb console capture to prevent MemoryError in subprocesses
+            # (reward functions run_tests_for_one_example forks subprocesses that print to stdout,
+            # and wandb's console capture can OOM when intercepting those prints).
+            # Explicitly pass mode from env so Ray workers (which may inherit stale env) use the right mode.
+            wandb_mode = os.environ.get("WANDB_MODE", "online")
+            settings = wandb.Settings(console="off", mode=wandb_mode)
             if config and config["trainer"].get("wandb_proxy", None):
-                settings = wandb.Settings(https_proxy=config["trainer"]["wandb_proxy"])
+                settings = wandb.Settings(console="off", mode=wandb_mode, https_proxy=config["trainer"]["wandb_proxy"])
             entity = os.environ.get("WANDB_ENTITY", None)
 
-
-            wandb.init(project=project_name, name=experiment_name, entity=entity, config=config, settings=settings, group=group_name)
-            self.logger["wandb"] = wandb
+            try:
+                wandb.init(project=project_name, name=experiment_name, entity=entity, config=config, settings=settings, group=group_name)
+                self.logger["wandb"] = wandb
+            except Exception as e:
+                print(f"WARNING: wandb.init() failed ({e}), falling back to console-only logging.")
+                wandb.init(project=project_name, name=experiment_name, entity=entity, config=config, settings=settings, group=group_name, mode="offline")
+                self.logger["wandb"] = wandb
 
         if "trackio" in default_backend:
             import trackio

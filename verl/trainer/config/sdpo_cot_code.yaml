@@ -27,6 +27,11 @@ actor_rollout_ref:
       max_cot_len: 2048
       max_reprompt_len: 12288
       include_reward_signal: false
+      use_repair_teacher: true
+      success_solution_mode: code_only   # "full" or "code_only"
+      student_attempt_mode: code_only    # "full" or "code_only"
+      distill_mode: correct_only         # "correct_only" or "always_distill"
+      grpo_student: true
       # {env_feedback} is filled with test output / error messages from the reward function.
       # If no feedback is available, it is replaced with "(No test feedback available)".
       cot_template: "Below is a competitive programming problem, your student's previous\

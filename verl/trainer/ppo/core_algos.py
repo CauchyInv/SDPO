@@ -1165,15 +1165,76 @@ def compute_self_distillation_loss(
         log_ratio = student_log_probs - teacher_log_probs
         per_token_loss = log_ratio.detach() * student_log_probs
 
+    # --- Token-level advantage metrics (always logged) ---
+    token_adv = (teacher_log_probs - student_log_probs).detach()
+    _adv_vals = token_adv[loss_mask.bool()]
+    if _adv_vals.numel() > 0:
+        metrics["self_distillation/token_adv_mean"] = _adv_vals.mean().item()
+        metrics["self_distillation/token_adv_std"] = _adv_vals.std().item()
+        metrics["self_distillation/token_adv_min"] = _adv_vals.min().item()
+        metrics["self_distillation/token_adv_max"] = _adv_vals.max().item()
+
+    # --- Build per-token scale (IS clip × optional adv_reshape) ---
+    scale = torch.ones_like(per_token_loss)
+
     is_clip = self_distillation_config.is_clip
     if is_clip is not None:
         if old_log_probs is None:
             raise ValueError("old_log_probs is required for distillation IS ratio.")
-
         negative_approx_kl = (student_log_probs - old_log_probs).detach()
         negative_approx_kl = torch.clamp(negative_approx_kl, min=-20.0, max=20.0)
         ratio = torch.exp(negative_approx_kl).clamp(max=is_clip)
-        per_token_loss = per_token_loss * ratio
+        scale = scale * ratio
+
+    if getattr(self_distillation_config, "adv_reshape", False):
+        valid_mask = response_mask.float()  # (bs, seq_len)
+
+        # Z-score normalise by per-sequence RMS (no mean subtraction — keeps zero as teacher≈student)
+        masked_sq = (token_adv ** 2) * valid_mask
+        count = valid_mask.sum(dim=1, keepdim=True).clamp(min=1.0)
+        sigma_rms = (masked_sq.sum(dim=1, keepdim=True) / count).sqrt()
+        A_tilde = token_adv / (sigma_rms + 1e-8)  # (bs, seq_len)
+
+        # Causal EMA: τ_t = β·τ_{t-1} + (1-β)·Ã_{t-1}, τ_0 = 0
+        beta = self_distillation_config.adv_reshape_beta
+        tau = torch.zeros_like(A_tilde)
+        for t in range(1, A_tilde.shape[1]):
+            prev_valid = valid_mask[:, t - 1]
+            tau[:, t] = beta * tau[:, t - 1] + (1 - beta) * A_tilde[:, t - 1] * prev_valid
+
+        # f(τ) = 5^tanh(α·τ); f(0)=1, f(+∞)→5, f(-∞)→0.2
+        alpha_r = self_distillation_config.adv_reshape_alpha
+        f_tau = torch.pow(
+            torch.tensor(5.0, dtype=tau.dtype, device=tau.device),
+            torch.tanh(alpha_r * tau),
+        )
+        scale = scale * f_tau
+
+        # Optional combined clip for IS × f(τ)
+        total_clip = getattr(self_distillation_config, "adv_reshape_total_clip", None)
+        if total_clip is not None:
+            scale = scale.clamp(max=total_clip)
+
+        # Metrics for τ, f(τ), and reshaped adv
+        _valid = loss_mask.bool()
+        if _valid.any():
+            _tau_v = tau[_valid]
+            _f_v = f_tau[_valid]
+            _reshaped_v = (token_adv * f_tau)[_valid]
+            metrics["self_distillation/tau_mean"] = _tau_v.mean().item()
+            metrics["self_distillation/tau_std"] = _tau_v.std().item()
+            metrics["self_distillation/tau_min"] = _tau_v.min().item()
+            metrics["self_distillation/tau_max"] = _tau_v.max().item()
+            metrics["self_distillation/f_tau_mean"] = _f_v.mean().item()
+            metrics["self_distillation/f_tau_std"] = _f_v.std().item()
+            metrics["self_distillation/f_tau_min"] = _f_v.min().item()
+            metrics["self_distillation/f_tau_max"] = _f_v.max().item()
+            metrics["self_distillation/reshaped_adv_mean"] = _reshaped_v.mean().item()
+            metrics["self_distillation/reshaped_adv_std"] = _reshaped_v.std().item()
+            metrics["self_distillation/reshaped_adv_min"] = _reshaped_v.min().item()
+            metrics["self_distillation/reshaped_adv_max"] = _reshaped_v.max().item()
+
+    per_token_loss = per_token_loss * scale
 
     # Apply rollout correction weights if provided
     if rollout_is_weights is not None:
